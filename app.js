@@ -7,10 +7,13 @@
   var app = document.getElementById("app");
   var toastEl = document.getElementById("toast");
   var printRoot = document.getElementById("print-root");
-  var CAT = null;            // каталог: предметы, классы, темы
+  var CAT = null;            // каталог: предметы и счётчики по классам
   var CFG = {};              // оператор, почта, версия
   var LESSONS = {};          // загруженные уроки
-  var PROGRAM = {};          // программа на год по классам, грузится по запросу
+  var GCAT = {};             // темы года по классам, грузятся по запросу
+  var GWAIT = {}, GFAIL = {}; // идущие и неудавшиеся загрузки классов
+  var INDEX = {};            // готовые уроки по id
+  var FILES = {};            // идущие загрузки файлов с уроками
   var audio = new Audio();   // один проигрыватель на всё приложение
   audio.preload = "none";
 
@@ -47,6 +50,9 @@
     clearTimeout(toastTimer); toastTimer = setTimeout(function () { toastEl.classList.remove("show"); }, 3200);
   }
   var ICONS = {
+    down: '<path d="m6 9 6 6 6-6"/>', up: '<path d="m6 15 6-6 6 6"/>', search: '<circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/>',
+    plan: '<path d="M6 3h9l4 4v14H6z"/><path d="M9 11h7M9 15h7"/>',
+    link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
     play: '<path d="M7 4v16l13-8z"/>', pause: '<path d="M7 4h4v16H7zM14 4h4v16h-4z"/>',
     left: '<path d="m14 6-6 6 6 6"/>', right: '<path d="m10 6 6 6-6 6"/>',
     full: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>', x: '<path d="M6 6l12 12M18 6 6 18"/>',
@@ -66,12 +72,15 @@
   /* ---------- сохранение в браузере ---------- */
   var KEY = "uroker-trial-v1";
   function readState() {
-    var st = { classes: [], last: null, teacher: "", theme: "auto" };
+    var st = { classes: [], last: null, lastInfo: null, teacher: "", theme: "auto", seen: {} };
     try {
       var saved = JSON.parse(localStorage.getItem(KEY) || "null");
       if (saved && Array.isArray(saved.classes)) {
         st.last = typeof saved.last === "string" ? saved.last : null;
+        var li = saved.lastInfo;
+        st.lastInfo = st.last && li && typeof li.t === "string" ? { t: li.t.slice(0, 160), g: +li.g || 0, s: String(li.s || "") } : null;
         st.teacher = typeof saved.teacher === "string" ? saved.teacher.slice(0, 40) : "";
+        if (saved.seen && typeof saved.seen === "object") Object.keys(saved.seen).slice(0, 6000).forEach(function (k) { if (/^g[1-9]-[a-z]+-[a-z0-9]+$/.test(k)) st.seen[k] = 1; });
         st.theme = typeof saved.theme === "string" ? saved.theme : "auto";
         st.classes = saved.classes.filter(function (c) { return c && typeof c.id === "string" && typeof c.name === "string"; }).map(function (c) {
           return { id: c.id, name: c.name.slice(0, 12), grade: +c.grade >= 1 && +c.grade <= 9 ? +c.grade : 1,
@@ -90,18 +99,42 @@
             test: { vars: 2, per: 8, open: true, seed: 1, key: false }, quiz: null, print: "one" };
 
   /* ---------- данные ---------- */
-  function getJSON(url) {
-    return fetch(url, { cache: "no-cache" }).then(function (r) { if (!r.ok) throw new Error(url + " " + r.status); return r.json(); });
+  function getJSON(url, fresh) {
+    return fetch(url, fresh ? { cache: "no-cache" } : {}).then(function (r) { if (!r.ok) throw new Error(url + " " + r.status); return r.json(); });
   }
-  function lessonMeta(id) {
-    var p = id.split("-"); var g = p[0].slice(1), s = p[1];
-    var list = (CAT.grades[g] || {})[s] || [];
-    for (var i = 0; i < list.length; i++) if (list[i].id === id) return { grade: +g, subj: s, n: list[i].n, pn: list[i].pn || 0, title: list[i].title, section: list[i].section, dur: list[i].dur, list: list };
-    return null;
+  function ver(url) { return url + "?v=" + (CAT.v || ""); }
+  function gradeOf(id) { var m = /^g([1-9])-[a-z]+-/.exec(id || ""); return m ? +m[1] : 0; }
+  /* строка каталога: [номер урока, тема, номер раздела, вид (0 урок, 1 контрольная, 2 резерв, 3 тема региона), id урока, слайдов, секунд звука] */
+  function indexGrade(g, d) {
+    Object.keys(d).forEach(function (k) {
+      var x = d[k], list = [];
+      x.rows.forEach(function (r) {
+        if (!r[4]) return;
+        var m = { id: r[4], grade: +g, subj: k, n: r[0], pn: r[0], title: r[1], section: x.sec[r[2]] || "", slides: r[5] || 0, dur: r[6] || 0, list: list };
+        list.push(m); INDEX[m.id] = m;
+      });
+    });
+  }
+  function loadGrade(g) {
+    if (GCAT[g]) return Promise.resolve(GCAT[g]);
+    if (!GWAIT[g]) GWAIT[g] = getJSON(ver("cat-g" + g + ".json")).then(function (d) { indexGrade(g, d); GCAT[g] = d; delete GWAIT[g]; return d; }, function (e) { delete GWAIT[g]; throw e; });
+    return GWAIT[g];
+  }
+  function lessonMeta(id) { return INDEX[id] || null; }
+  function loadFile(name) {
+    if (!FILES[name]) FILES[name] = getJSON(ver(name)).then(null, function (e) { delete FILES[name]; throw e; });
+    return FILES[name];
   }
   function loadLesson(id) {
     if (LESSONS[id]) return Promise.resolve(LESSONS[id]);
-    return getJSON(id + ".json").then(function (d) { LESSONS[id] = d; return d; });
+    var m = /^(g\d-[a-z]+)-p(\d{3})$/.exec(id);
+    /* уроки массового формата лежат пачками: соседние темы открываются без новой загрузки */
+    if (!m) return loadFile(id + ".json").then(function (d) { LESSONS[id] = d; return d; });
+    return loadFile("pk-" + m[1] + "-" + ("0" + Math.floor((+m[2] - 1) / (CAT.pack || 10))).slice(-2) + ".json").then(function (d) {
+      Object.keys(d).forEach(function (k) { LESSONS[k] = d[k]; });
+      if (!LESSONS[id]) throw new Error("нет урока " + id);
+      return LESSONS[id];
+    });
   }
   function subjName(s, g) {
     var x = CAT.subjects[s] || {};
@@ -111,13 +144,9 @@
     var x = CAT.subjects[s] || {};
     return '<span class="subj"><i class="dot" style="background:' + (x.color || "#888") + '"></i>' + esc(subjName(s, g)) + "</span>";
   }
+  function cnt(g, k) { return ((CAT.counts || {})[g] || {})[k] || [0, 0, 0]; }
   function gradeSubjects(g) {
-    var have = CAT.grades[g] || {}, cnt = (CAT.counts || {})[g] || {};
-    return (CAT.order || Object.keys(CAT.subjects)).filter(function (k) { return (have[k] && have[k].length) || cnt[k]; });
-  }
-  function loadProgram(g) {
-    if (PROGRAM[g]) return Promise.resolve(PROGRAM[g]);
-    return getJSON("program-g" + g + ".json").then(function (d) { PROGRAM[g] = d; return d; });
+    return (CAT.order || Object.keys(CAT.subjects)).filter(function (k) { return cnt(g, k)[2]; });
   }
 
   /* ---------- маршруты ---------- */
@@ -141,7 +170,7 @@
     var nav = [["start", "Начать урок", "cta", "Начать"], ["my", "Мои уроки", "", "Мои уроки"], ["how", "Как это работает", "", "Помощь"]].map(function (n) {
       return '<a href="#/' + n[0] + '" class="' + n[2] + (active === n[0] && !n[2] ? " on" : "") + '"' + (active === n[0] ? ' aria-current="page"' : "") + ' aria-label="' + n[1] + '"><span class="l">' + n[1] + '</span><span class="s" aria-hidden="true">' + n[3] + "</span></a>";
     }).join("");
-    return '<div class="trial-flag">Пробная версия: <b>1–9 классы · ' + CAT.total + " " + plural(CAT.total, "готовый урок", "готовых урока", "готовых уроков") + ' · программа на год</b>. Всё бесплатно, регистрация не нужна.</div>' +
+    return '<div class="trial-flag">Пробная версия: <b>1–9 классы · ' + CAT.total + " " + plural(CAT.total, "урок", "урока", "уроков") + ' с презентацией и тестом · вся программа на год</b>. Всё бесплатно, регистрация не нужна.</div>' +
       '<header class="top"><div class="wrap top-in"><a class="brand" href="#/"><img src="logo-96.png" alt="" width="44" height="44"><span>Урокер</span></a><nav class="nav" aria-label="Разделы">' + nav + "</nav></div></header>" +
       '<main><div class="wrap">' + body + "</div></main>" + footer();
   }
@@ -149,7 +178,7 @@
     var op = CFG.operator ? esc(CFG.operator) : "данные оператора будут указаны до открытия регистрации";
     var mail = CFG.email ? ' · <a href="mailto:' + esc(CFG.email) + '">' + esc(CFG.email) + "</a>" : "";
     return '<footer class="foot"><div class="wrap"><div class="foot-grid"><div class="stack tight"><div class="row"><img src="logo-96.png" alt="" width="40" height="40" style="border-radius:10px"><b style="font-family:var(--font-display);color:#fff;font-size:18px">Урокер</b></div>' +
-      "<p>Готовые материалы к урокам для учителей 1–9 классов: презентация, аудио и тест к каждой теме.</p><p>Пробная версия. Оплата не принимается, договоры не заключаются.</p></div>" +
+      "<p>Готовые материалы к урокам для учителей 1–9 классов: презентация, подсказки учителю и тест к каждой теме года.</p><p>Пробная версия. Оплата не принимается, договоры не заключаются.</p></div>" +
       '<div><h3>Разделы</h3><ul><li><a href="#/start">Начать урок</a></li><li><a href="#/my">Мои уроки</a></li><li><a href="#/how">Как это работает</a></li></ul></div>' +
       '<div><h3>Документы</h3><ul><li><a href="terms.html">Условия использования</a></li><li><a href="privacy.html">Персональные данные</a></li><li>Оператор сервиса: ' + op + mail + "</li></ul></div></div>" +
       '<div class="fine"><span>Данные, которые вы вводите (классы и сохранённые уроки), хранятся только в вашем браузере и не передаются на сервер. Счётчиков посещений и рекламы на сайте нет.</span>' +
@@ -161,24 +190,24 @@
   /* ---------- главная ---------- */
   function viewHome() {
     var cont = "";
-    if (S.last && lessonMeta(S.last)) {
-      var m = lessonMeta(S.last);
-      cont = '<div class="card lift row between" style="margin-bottom:28px"><div class="stack tight"><span class="pill violet">Вы остановились здесь</span><b>' + esc(m.title) + "</b>" +
-        '<span class="muted small">' + m.grade + " класс · " + esc(subjName(m.subj, m.grade)) + '</span></div><a class="btn primary" href="#/lesson/' + S.last + '">Продолжить</a></div>';
+    if (S.last && gradeOf(S.last)) {
+      var li = S.lastInfo || { t: "Последний открытый урок", g: gradeOf(S.last), s: S.last.split("-")[1] };
+      cont = '<div class="card lift row between" style="margin-bottom:28px"><div class="stack tight"><span class="pill violet">Вы остановились здесь</span><b>' + esc(li.t) + "</b>" +
+        '<span class="muted small">' + li.g + " класс · " + esc(subjName(li.s, li.g)) + '</span></div><a class="btn primary" href="#/lesson/' + S.last + '">Продолжить</a></div>';
     }
     var hello;
     if (S.teacher && !U.nameEdit) hello = '<div class="hello"><span>Здравствуйте, <b>' + esc(S.teacher) + '</b>! Что ведём сегодня?</span><button class="linkbtn" data-act="nameEdit">изменить имя</button></div>';
     else hello = '<form class="card hello-form" id="name-form" style="margin-bottom:20px"><div class="field"><label for="teacher-name">Как к вам обращаться?</label><input id="teacher-name" type="text" maxlength="40" placeholder="Например, Марина Ивановна" autocomplete="off" value="' + esc(S.teacher || "") + '"></div><button class="btn primary" type="submit">Запомнить</button><span class="muted small" style="flex-basis:100%">Имя хранится только в этом браузере и нужно для приветствия.</span></form>';
     var strip = '<section class="section"><div class="section-head"><span class="eyebrow">Быстрый выбор</span><h2>Какой у вас класс?</h2></div><div class="grade-strip">' + [1, 2, 3, 4, 5, 6, 7, 8, 9].map(function (n) {
-      var ready = 0, gs = CAT.grades[n] || {}; Object.keys(gs).forEach(function (k) { ready += gs[k].length; });
+      var ready = 0; gradeSubjects(n).forEach(function (k) { ready += cnt(n, k)[0]; });
       return '<button data-act="homeGrade" data-g="' + n + '"><b>' + n + '</b><span class="muted small">класс</span><span class="muted small">' + ready + " " + plural(ready, "урок", "урока", "уроков") + "</span></button>";
     }).join("") + '</div><div class="subj-cloud" style="margin-top:14px">' + (CAT.order || Object.keys(CAT.subjects)).map(function (k) { var x = CAT.subjects[k]; return "<span>" + (x.icon || "") + " " + esc(x.name) + "</span>"; }).join("") + "</div></section>";
-    var what = [["slides", "Презентация", "От 10 до 18 ярких слайдов на тему: правила, схемы, таблицы, задания. Семь оформлений на выбор. Можно распечатать."],
-                ["audio", "Аудио", "Диктор объясняет тему по слайдам. Включите классу или послушайте сами перед уроком."],
-                ["test", "Тест", "Банк из 18 вопросов. Сайт сам собирает варианты: набор и порядок вопросов в них разные."]];
+    var what = [["slides", "Презентация", "От 10 до 18 ярких слайдов на тему: правила, схемы, таблицы, задания с ответом по нажатию. Семь оформлений на выбор. Можно распечатать."],
+                ["plan", "План урока", "Подсказка учителю к каждому слайду: что сказать и что сделать. Цель урока, новые слова и задания с образцами ответов."],
+                ["test", "Тест", "Банк из 15–18 вопросов. Сайт сам собирает варианты: набор и порядок вопросов в них разные."]];
     var faq = [
       ["Нужно ли что-то устанавливать или регистрироваться?", "Нет. Сайт открывается в браузере на компьютере, ноутбуке и телефоне. В пробной версии вход не нужен."],
-      ["По какой программе сделаны уроки?", "Темы взяты из федеральных рабочих программ для 1–9 классов. В разделе «Начать урок» виден весь список тем на год. Готовые уроки открываются сразу, остальные помечены «готовится» и добавляются партиями."],
+      ["По какой программе сделаны уроки?", "Темы взяты из федеральных рабочих программ для 1–9 классов. В разделе «Начать урок» виден весь год урок за уроком. По математике, алгебре и геометрии программа даёт только крупные темы с часами, поэтому уроки внутри тем мы разложили сами."],
       ["Можно ли поменять вид слайдов?", "Да. Над презентацией есть ряд «Оформление»: ночь, конфетти, тетрадь, школьная доска, комикс, космос и природа. Выбор запоминается в вашем браузере."],
       ["Кто пишет материалы?", "В пробной версии материалы подготовлены с помощью нейросети по федеральной программе. Методист их ещё не проверял, поэтому перед уроком просмотрите слайды и тест."],
       ["Можно ли распечатать?", "Да. У презентации и у теста есть кнопка «Печать». Слайды печатаются по одному, по два или по четыре на лист."],
@@ -186,10 +215,10 @@
       ["Что будет дальше?", "Мы собираем замечания учителей и по ним решаем, что добавить, а что убрать. Напишите, чего вам не хватило."]
     ];
     return hello + cont + '<section class="hero"><div class="stack"><span class="pill mint">Для учителей 1–9 классов</span><h1>Готовы к уроку <span class="grad-text">ещё до его начала</span></h1>' +
-      '<p class="lead">Выберите класс, предмет и тему. Презентация, аудио и тест уже готовы: открывайте и ведите урок.</p>' +
+      '<p class="lead">Выберите класс, предмет и тему. Презентация, план и тест уже готовы: открывайте и ведите урок.</p>' +
       '<div class="row"><a class="btn primary big" href="#/start">' + icon("play", 22) + 'Начать урок</a><a class="btn big ghost" href="#/how">Как это работает</a></div></div>' +
       '<div class="hero-art" aria-hidden="true"><span class="glow"></span><img class="hero-logo" src="logo-512.png" alt="" width="512" height="512">' +
-      '<div class="glass g1">' + icon("slides", 26) + '<b>Презентация</b></div><div class="glass g2">' + icon("audio", 26) + '<b>Аудио</b><span class="wave"><i></i><i></i><i></i><i></i><i></i></span></div>' +
+      '<div class="glass g1">' + icon("slides", 26) + '<b>Презентация</b></div><div class="glass g2">' + icon("plan", 26) + "<b>План урока</b></div>" +
       '<div class="glass g3">' + icon("test", 26) + "<b>Тест</b></div></div></section>" + strip +
       '<section class="section what"><div class="section-head"><span class="eyebrow">Что вы получаете</span><h2>Три материала к каждому уроку</h2></div><div class="grid c3">' +
       what.map(function (w) { return '<div class="card stack tight"><span class="ico">' + icon(w[0], 28) + "</span><h3>" + w[1] + '</h3><p class="muted">' + w[2] + "</p></div>"; }).join("") + "</div></section>" +
@@ -200,51 +229,75 @@
   }
 
   /* ---------- начать урок ---------- */
+  function addClass() { return U.addFor ? S.classes.filter(function (c) { return c.id === U.addFor; })[0] || null : null; }
+  /* разделы программы; длинный раздел режем на части по 25 уроков, чтобы список не превращался в простыню */
+  function secGroups(x) {
+    var out = [], cur = null;
+    x.rows.forEach(function (r) {
+      if (!cur || cur.si !== r[2] || cur.rows.length >= 25) { cur = { si: r[2], title: x.sec[r[2]] || "", rows: [] }; out.push(cur); }
+      cur.rows.push(r);
+    });
+    return out;
+  }
+  function rowHtml(r, addCls) {
+    var t = r[3] || 0, id = r[4];
+    if (id) {
+      return '<button class="lrow ready' + (S.last === id ? " last" : "") + (S.seen[id] ? " seen" : "") + '" data-act="' + (addCls ? "addToClass" : "open") + '" data-id="' + id + '"><span class="n">' + r[0] + '</span><span class="t">' + esc(r[1]) + "</span>" +
+        '<span class="go">' + (addCls ? icon("plus", 16) + "В класс" : "Открыть" + icon("right", 16)) + "</span></button>";
+    }
+    var st = t === 1 ? "контрольная работа" : t === 2 ? "резервный урок" : t === 3 ? "тема вашего региона" : "готовится";
+    return '<div class="lrow off"><span class="n">' + r[0] + '</span><span class="t">' + esc(r[1]) + '</span><span class="st">' + st + "</span></div>";
+  }
+  function topicList(g, s, addCls) {
+    var x = (GCAT[g] || {})[s]; if (!x) return '<p class="muted">По этому предмету уроков пока нет.</p>';
+    var q = (U.filter || "").trim().toLowerCase();
+    if (q) {
+      var hit = x.rows.filter(function (r) { return r[1].toLowerCase().indexOf(q) >= 0; });
+      if (!hit.length) return '<p class="muted">Ничего не нашлось. Попробуйте одно слово из темы.</p>';
+      return '<div class="lsec open"><div class="lrows">' + hit.slice(0, 60).map(function (r) { return rowHtml(r, addCls); }).join("") + "</div></div>" +
+        (hit.length > 60 ? '<p class="muted small" style="margin-top:8px">Показаны первые 60 тем из ' + hit.length + ". Уточните запрос.</p>" : "");
+    }
+    var groups = secGroups(x), key = g + "-" + s;
+    if (U.secKey !== key) {   /* первый показ предмета: открыт раздел с последним уроком учителя, иначе первый */
+      U.secKey = key; U.openSec = {};
+      var at = 0; groups.forEach(function (gp, i) { if (gp.rows.some(function (r) { return r[4] && r[4] === S.last; })) at = i; });
+      U.openSec[at] = true;
+    }
+    if (groups.length === 1) return '<div class="lsec open"><div class="lrows">' + groups[0].rows.map(function (r) { return rowHtml(r, addCls); }).join("") + "</div></div>";
+    return groups.map(function (gp, i) {
+      var open = !!U.openSec[i], a = gp.rows[0][0], b = gp.rows[gp.rows.length - 1][0];
+      return '<div class="lsec' + (open ? " open" : "") + '"><button class="lsec-head" data-act="sec" data-i="' + i + '" aria-expanded="' + open + '"><span class="t">' + esc(gp.title || "Уроки") + '</span><span class="r">' + (a === b ? "урок " + a : "уроки " + a + "–" + b) + "</span>" + icon(open ? "up" : "down", 18) + "</button>" +
+        (open ? '<div class="lrows">' + gp.rows.map(function (r) { return rowHtml(r, addCls); }).join("") + "</div>" : "") + "</div>";
+    }).join("");
+  }
   function viewStart() {
     var g = U.grade, s = U.subj;
-    var addCls = U.addFor ? S.classes.filter(function (c) { return c.id === U.addFor; })[0] : null;
+    var addCls = addClass();
     if (addCls) g = U.grade = addCls.grade;
     if (g && s && gradeSubjects(g).indexOf(s) < 0) s = U.subj = null;
     var grades = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(function (n) {
       return '<button class="opt grade' + (g === n ? " on" : "") + '" data-act="grade" data-g="' + n + '"' + (addCls && addCls.grade !== n ? " disabled" : "") + '><span class="big">' + n + '</span><span class="muted small">класс</span></button>';
     }).join("");
     var subs = g ? gradeSubjects(g).map(function (k) {
-      var x = CAT.subjects[k], ready = ((CAT.grades[g] || {})[k] || []).length, all = ((CAT.counts || {})[g] || {})[k] || 0;
+      var x = CAT.subjects[k], c = cnt(g, k);
       return '<button class="opt' + (s === k ? " on" : "") + '" data-act="subj" data-s="' + k + '"><span class="row" style="gap:8px"><span class="s-ico" aria-hidden="true">' + (x.icon || "") + "</span>" + esc(subjName(k, g)) + '</span><span class="muted small">' +
-        ready + " " + plural(ready, "урок готов", "урока готовы", "уроков готовы") + (all ? " · в программе " + all : "") + "</span></button>";
+        (c[0] >= c[1] ? c[0] + " " + plural(c[0], "урок", "урока", "уроков") : "готово " + c[0] + " из " + c[1]) + "</span></button>";
     }).join("") : "";
-    var topics = "", prog = "";
+    var topics = "";
     if (g && s) {
-      var list = (CAT.grades[g] || {})[s] || [];
-      topics = list.map(function (t) {
-        var act = addCls ? '<span class="go">' + icon("plus", 18) + "В класс " + esc(addCls.name) + "</span>" : '<span class="go">Открыть' + icon("right", 18) + "</span>";
-        return '<button class="topic" data-act="' + (addCls ? "addToClass" : "open") + '" data-id="' + t.id + '"><span class="n">' + t.n + "</span><span>" + esc(t.title) + (t.fmt === 2 ? '<span class="tag">новый формат</span>' : "") +
-          "<small>" + esc(t.section) + (t.slides ? " · " + t.slides + " " + plural(t.slides, "слайд", "слайда", "слайдов") : "") + (t.dur ? " · аудио " + mmss(t.dur) : "") + "</small></span>" + act + "</button>";
-      }).join("");
-      var all = ((CAT.counts || {})[g] || {})[s] || 0;
-      if (all) {
-        if (!U.showProg) prog = '<div class="prog"><div class="row between"><div class="stack tight"><h3>Программа на год: ' + all + " " + plural(all, "тема", "темы", "тем") + '</h3><span class="muted small">Темы взяты из федеральной рабочей программы. Готовые уроки открываются, остальные добавляются партиями.</span></div><button class="btn" data-act="prog">Показать всю программу</button></div></div>';
-        else if (!PROGRAM[g]) prog = '<div class="prog"><p class="muted" id="prog-wait">Загружаю программу…</p></div>';
-        else {
-          var byPn = {}; list.forEach(function (t) { if (t.pn) byPn[t.pn] = t; });
-          var sec = null, rows = (PROGRAM[g][s] || []).map(function (r) {
-            var head = "";
-            if (r.section && r.section !== sec) { sec = r.section; head = '<div class="prog-sec">' + esc(sec) + "</div>"; }
-            var rd = byPn[r.n], st;
-            if (rd) st = addCls ? '<button class="btn sm" data-act="addToClass" data-id="' + rd.id + '">В класс</button>' : '<a href="#/lesson/' + rd.id + '">Открыть урок</a>';
-            else st = r.type === "control" ? "контрольная работа" : r.type === "reserve" ? "резерв" : "готовится";
-            return head + '<div class="prow' + (rd ? " ready" : "") + (r.type !== "lesson" ? " ctrl" : "") + '"><span class="n">' + r.n + '</span><span class="t">' + esc(r.title) + '</span><span class="st">' + st + "</span></div>";
-          }).join("");
-          prog = '<div class="prog"><div class="row between"><h3>Программа на год: ' + all + " " + plural(all, "тема", "темы", "тем") + '</h3><button class="btn sm" data-act="prog">Свернуть</button></div><div class="prog-list">' + rows + "</div></div>";
-        }
-      }
+      var c = cnt(g, s);
+      if (GFAIL[g]) topics = '<div class="note"><b>Не получилось загрузить темы.</b><span>Проверьте интернет. <button class="btn sm" data-act="reload">Попробовать ещё раз</button></span></div>';
+      else if (!GCAT[g]) topics = '<p class="muted">Загружаю темы…</p>';
+      else topics = '<div class="lhead"><span class="muted small">В году ' + c[2] + " " + plural(c[2], "урок", "урока", "уроков") + " по программе. Презентация и тест готовы к " + c[0] + (c[0] < c[1] ? ", остальные добавляются." : c[2] > c[1] ? ": у контрольных и резервных уроков их нет." : ".") + " Галочкой отмечены уроки, которые вы уже открывали.</span>" +
+        '<label class="lfind">' + icon("search", 18) + '<input id="topic-filter" type="search" placeholder="Найти тему" autocomplete="off" aria-label="Найти тему по слову" value="' + esc(U.filter || "") + '"></label></div>' +
+        '<div id="topic-list">' + topicList(g, s, addCls) + "</div>";
     }
     var head = addCls ? '<div class="note" style="margin-bottom:16px"><b>Добавляем урок в класс ' + esc(addCls.name) + '.</b><span>Выберите предмет и тему. <button class="btn sm" data-act="cancelAdd">Отменить</button></span></div>' : "";
     return '<div class="page-head"><div><h2>Начать урок</h2><p>Три шага: класс, предмет, тема. Урок откроется сразу.</p></div></div>' + head +
       '<div class="card"><div class="pick-step"><span class="step-n">1</span><div><h3>Какой класс?</h3><div class="opt-grid g9">' + grades + "</div></div></div>" +
       '<div class="pick-step' + (g ? "" : " off") + '"><span class="step-n">2</span><div><h3>Какой предмет?</h3>' + (subs ? '<div class="opt-grid">' + subs + "</div>" : '<p class="muted">Сначала выберите класс.</p>') + "</div></div>" +
       '<div class="pick-step' + (g && s ? "" : " off") + '" id="step-topics"><span class="step-n">3</span><div><h3>Какая тема?</h3>' +
-      (g && s ? (topics ? '<div class="topics">' + topics + "</div>" : '<p class="muted">Готовых уроков по этому предмету пока нет. Ниже видно, какие темы есть в программе.</p>') + prog : '<p class="muted">Сначала выберите класс и предмет.</p>') + "</div></div></div>";
+      (g && s ? topics : '<p class="muted">Сначала выберите класс и предмет.</p>') + "</div></div></div>";
   }
 
   /* ---------- слайды ---------- */
@@ -325,27 +378,34 @@
     var cues = document.querySelectorAll(".cue"); for (var c = 0; c < cues.length; c++) cues[c].classList.toggle("on", c === i);
   }
   function boardBlock(withSay) {
+    var cur = curLesson(), hasAudio = !!(cur && cur.audio);
     return '<div class="board-wrap" id="board-wrap"><div class="board" id="board"></div><div class="board-bar"><div class="row"><button class="btn sm" id="b-prev" data-act="prev">' + icon("left", 18) + 'Назад</button><button class="btn sm primary" id="b-next" data-act="next">Дальше' + icon("right", 18) + "</button>" +
-      '<button class="btn sm mint" data-act="playToggle" id="b-play" aria-label="Озвучка: включить или поставить на паузу">' + icon("play", 18) + '<span>С озвучкой</span></button></div><div class="dots" id="dots"></div><div class="row"><button class="btn sm" data-act="blank">Погасить экран</button><button class="btn sm" data-act="full" id="b-full" aria-label="На весь экран: открыть или закрыть">' + icon("full", 18) + "<span>На весь экран</span></button></div></div>" +
-      (withSay ? '<div class="say"><b>Текст диктора:</b><span id="say-text"></span></div>' : "") + "</div>";
+      (hasAudio ? '<button class="btn sm mint" data-act="playToggle" id="b-play" aria-label="Озвучка: включить или поставить на паузу">' + icon("play", 18) + "<span>С озвучкой</span></button>" : "") + '</div><div class="dots" id="dots"></div><div class="row"><button class="btn sm" data-act="blank">Погасить экран</button><button class="btn sm" data-act="full" id="b-full" aria-label="На весь экран: открыть или закрыть">' + icon("full", 18) + "<span>На весь экран</span></button></div></div>" +
+      (withSay ? '<div class="say"><b>' + (hasAudio ? "Текст диктора:" : "Подсказка учителю:") + '</b><span id="say-text"></span></div>' : "") + "</div>";
   }
 
   /* ---------- урок ---------- */
   function curLesson() { var r = route(); return r.name === "lesson" ? LESSONS[r.arg] : null; }
   function viewLesson(id) {
+    var none = '<div class="card empty"><h3>Такого урока нет</h3><a class="btn primary" href="#/start">Выбрать урок</a></div>';
+    var lg = gradeOf(id); if (!lg) return none;
+    if (GFAIL[lg] || U.lessonFail === id) return '<div class="card empty"><h3>Не получилось открыть урок</h3><p class="muted">Проверьте интернет и попробуйте ещё раз.</p><button class="btn primary" data-act="reload">Попробовать ещё раз</button></div>';
+    if (!GCAT[lg]) return '<div class="card empty" id="loading"><h3>Открываю урок…</h3><p class="muted">Если урок не появился за несколько секунд, проверьте интернет.</p></div>';
     var m = lessonMeta(id);
-    if (!m) return '<div class="card empty"><h3>Такого урока нет</h3><a class="btn primary" href="#/start">Выбрать урок</a></div>';
+    if (!m) return none;
     var les = LESSONS[id];
     var idx = m.list.map(function (x) { return x.id; }).indexOf(id);
     var prev = m.list[idx - 1], next = m.list[idx + 1];
-    var head = '<div class="crumbs"><a href="#/start">Начать урок</a><span>›</span><span>' + m.grade + " класс</span><span>›</span>" + subjTag(m.subj, m.grade) + "<span>›</span><span>" + (m.pn ? "урок " + m.pn + " по программе" : "тема " + m.n + " из " + m.list.length) + "</span></div>" +
-      '<div class="lesson-head"><div><h2>' + esc(m.title) + "</h2>" + (les ? "<p>" + esc(les.goal) + "</p>" : "") + '<p style="margin-top:8px"><span class="pill warn">Пробный материал: методист ещё не проверял</span></p></div><div class="row"><button class="btn" data-act="saveAsk">' + icon("save", 20) + "Сохранить в мой класс</button></div></div>";
+    var head = '<div class="crumbs"><a href="#/start">Начать урок</a><span>›</span><span>' + m.grade + " класс</span><span>›</span>" + subjTag(m.subj, m.grade) + "<span>›</span><span>" + "урок " + m.pn + " по программе" + "</span></div>" +
+      '<div class="lesson-head"><div><h2>' + esc(m.title) + "</h2>" + (les ? "<p>" + esc(les.goal) + "</p>" : "") + '<p style="margin-top:8px"><span class="pill warn">Пробный материал: методист ещё не проверял</span></p></div><div class="row"><button class="btn" data-act="saveAsk">' + icon("save", 20) + 'Сохранить в мой класс</button><button class="btn" data-act="share">' + icon("link", 20) + "Поделиться уроком</button></div></div>";
     if (!les) return head + '<div class="card empty" id="loading"><h3>Открываю урок…</h3><p class="muted">Если урок не появился за несколько секунд, проверьте интернет.</p><button class="btn" data-act="reload">Попробовать ещё раз</button></div>';
+    if (U.tab === "audio" && !les.audio) U.tab = "plan";
+    if (U.tab === "plan" && les.audio) U.tab = "audio";
     var tabs = [["slides", "Презентация", les.slides.length + " " + plural(les.slides.length, "слайд", "слайда", "слайдов")],
-                ["audio", "Аудио", les.audio ? mmss(les.audio.dur) : "скоро"], ["test", "Тест", les.bank.length + " вопросов в банке"]].map(function (t) {
+                les.audio ? ["audio", "Аудио", mmss(les.audio.dur)] : ["plan", "План урока", "подсказки к слайдам"], ["test", "Тест", les.bank.length + " вопросов в банке"]].map(function (t) {
       return '<button class="tab' + (U.tab === t[0] ? " on" : "") + '" data-act="tab" data-t="' + t[0] + '">' + icon(t[0], 24) + "<span>" + t[1] + "</span><small>" + t[2] + "</small></button>";
     }).join("");
-    var body = U.tab === "slides" ? tabSlides(les) : U.tab === "audio" ? tabAudio(les) : tabTest(les);
+    var body = U.tab === "slides" ? tabSlides(les) : U.tab === "audio" ? tabAudio(les) : U.tab === "plan" ? tabPlan(les) : tabTest(les);
     var nav = '<div class="row between" style="margin-top:28px">' + (prev ? '<a class="btn" href="#/lesson/' + prev.id + '">' + icon("left", 18) + "Предыдущая тема</a>" : "<span></span>") +
       (next ? '<a class="btn" href="#/lesson/' + next.id + '">Следующая тема' + icon("right", 18) + "</a>" : "<span></span>") + "</div>";
     return head + '<div class="tabs">' + tabs + "</div>" + body + nav;
@@ -363,6 +423,23 @@
       '<div class="row"><div class="seg">' + modes + "</div>" +
       '<button class="btn primary" data-act="printSlides">' + icon("print", 20) + "Печать</button></div></div>" +
       '<div class="card stack tight" style="margin-top:14px"><h3>Новые слова урока</h3><div class="row">' + les.words.map(function (w) { return '<span class="pill violet">' + esc(w) + "</span>"; }).join("") + "</div></div>";
+  }
+  function slideName(sl) { return sl.h || (sl.t === "quote" ? "Цитата" : "Слайд"); }
+  function planHtml(les, print) {
+    var rows = les.slides.map(function (sl, i) {
+      return print ? "<tr><td>" + (i + 1) + "</td><td><b>" + esc(slideName(sl)) + "</b></td><td>" + esc(sl.say) + (sl.t === "task" && sl.answer ? "<br><i>Ответ: " + esc(sl.answer) + "</i>" : "") + "</td></tr>"
+        : '<button class="cue' + (i === U.slide ? " on" : "") + '" data-act="planGo" data-i="' + i + '"><span class="t num">' + (i + 1) + "</span><span><b>" + esc(slideName(sl)) + '</b><span class="muted small">' + esc(sl.say) + "</span></span></button>";
+    }).join("");
+    var open = les.open.map(function (o) { return "<li>" + esc(o.q) + '<br><span class="' + (print ? "" : "muted small") + '">Образец ответа: ' + esc(o.a) + "</span></li>"; }).join("");
+    if (print) return '<div class="p-plan"><h4>' + esc(les.title) + " · " + les.grade + " класс · " + esc(subjName(les.subject, les.grade)) + "</h4><p><b>Цель урока:</b> " + esc(les.goal) + "</p><p><b>Новые слова:</b> " + esc(les.words.join(", ")) + "</p>" +
+      "<table><tr><th>№</th><th>Слайд</th><th>Что сказать и сделать</th></tr>" + rows + "</table><p><b>Задания без вариантов ответа</b></p><ol>" + open + '</ol><p class="pno">Урокер · материал подготовлен нейросетью, проверьте перед уроком</p></div>';
+    return rows;
+  }
+  function tabPlan(les) {
+    return '<div class="card row between"><div class="stack tight"><h3>Цель урока</h3><span>' + esc(les.goal) + '</span></div><button class="btn primary" data-act="printPlan">' + icon("print", 20) + "Печать плана</button></div>" +
+      '<div class="card stack tight" style="margin-top:14px"><h3>Новые слова урока</h3><div class="row">' + les.words.map(function (w) { return '<span class="pill violet">' + esc(w) + "</span>"; }).join("") + "</div></div>" +
+      '<h3 style="margin:24px 0 6px">Ход урока по слайдам</h3><p class="muted small" style="margin-bottom:12px">Подсказка к каждому слайду: что сказать классу и что сделать. Нажмите на строку, чтобы открыть этот слайд.</p><div class="cue-list">' + planHtml(les, false) + "</div>" +
+      '<div class="card stack tight" style="margin-top:18px"><h3>Задания без вариантов ответа</h3><ol class="open-list">' + les.open.map(function (o) { return "<li>" + esc(o.q) + '<br><span class="muted small">Образец ответа: ' + esc(o.a) + "</span></li>"; }).join("") + "</ol></div>";
   }
   function tabAudio(les) {
     if (!les.audio) return '<div class="card empty"><h3>Аудио к этому уроку готовится</h3><p class="muted">Пока можно открыть презентацию и прочитать текст диктора под слайдами.</p></div>';
@@ -434,11 +511,12 @@
       '<div class="row"><button class="btn primary" type="submit">' + icon("plus", 20) + 'Добавить класс</button><span class="muted small">Доступны 1–9 классы.</span></div></form>';
     if (!S.classes.length) {
       return '<div class="page-head"><div><h2>Мои уроки</h2><p>Здесь будут ваши классы и уроки, которые вы для них сохранили.</p></div></div>' +
-        '<div class="card empty" style="margin-bottom:16px"><img src="logo-192.png" alt="" width="96" height="96"><h3>Пока нет ни одного класса</h3><p class="muted" style="max-width:32em">Добавьте класс, который вы ведёте, например 3 В. Потом в него можно складывать готовые уроки: презентацию, аудио и тест.</p></div>' + form;
+        '<div class="card empty" style="margin-bottom:16px"><img src="logo-192.png" alt="" width="96" height="96"><h3>Пока нет ни одного класса</h3><p class="muted" style="max-width:32em">Добавьте класс, который вы ведёте, например 3 В. Потом в него можно складывать готовые уроки: презентацию, план и тест.</p></div>' + form;
     }
     var cards = S.classes.map(function (c) {
       var rows = c.lessons.map(function (l) {
-        var m = lessonMeta(l.id); if (!m) return "";
+        var m = lessonMeta(l.id), lg = gradeOf(l.id);
+        if (!m) return lg && !GCAT[lg] ? '<div class="saved"><span class="muted">' + (GFAIL[lg] ? "Урок не загрузился. Проверьте интернет и обновите страницу." : "Загружаю урок…") + "</span><span></span></div>" : "";
         return '<div class="saved' + (l.done ? " done" : "") + '"><div class="stack tight">' + subjTag(m.subj, m.grade) + "<b>" + esc(m.title) + '</b></div><div class="row"><a class="btn sm primary" href="#/lesson/' + l.id + '">Открыть</a>' +
           '<button class="btn sm" data-act="lessonDone" data-c="' + c.id + '" data-id="' + l.id + '">' + (l.done ? icon("check", 18) + "Проведён" : "Отметить проведённым") + "</button>" +
           '<button class="btn sm" data-act="lessonDel" data-c="' + c.id + '" data-id="' + l.id + '" aria-label="Убрать урок из класса">' + icon("trash", 18) + "</button></div></div>";
@@ -465,9 +543,9 @@
   /* ---------- как это работает ---------- */
   function viewHow() {
     var steps = [["Нажмите «Начать урок»", "Большая кнопка есть на главной странице и вверху каждого экрана."],
-                 ["Выберите класс, предмет и тему", "Три вопроса на одном экране: классы с 1 по 9, все основные предметы. Под готовыми уроками можно раскрыть программу на весь год."],
-                 ["Откройте презентацию", "В ряду «Оформление» выберите вид слайдов: от тетради в клетку до космоса. Кнопка «На весь экран» раскрывает слайды на доске. Листайте кнопками или стрелками на клавиатуре. Кнопка «С озвучкой» включает диктора, и слайды переключаются сами."],
-                 ["Включите аудио", "На вкладке «Аудио» весь текст диктора по слайдам. Нажмите на любую строку, чтобы начать с этого места."],
+                 ["Выберите класс, предмет и тему", "Три вопроса на одном экране: классы с 1 по 9, все основные предметы. Темы идут по порядку программы и собраны в разделы. Нужную тему можно найти по слову."],
+                 ["Откройте презентацию", "В ряду «Оформление» выберите вид слайдов: от тетради в клетку до космоса. Кнопка «На весь экран» раскрывает слайды на доске. Листайте кнопками или стрелками на клавиатуре. Задания открывают ответ по нажатию."],
+                 ["Загляните в план урока", "На вкладке «План урока» цель, новые слова и подсказка к каждому слайду: что сказать и что сделать. План можно распечатать. У первых уроков вместо плана вкладка «Аудио» с диктором."],
                  ["Соберите тест", "На вкладке «Тест» выберите число вариантов и вопросов. Сайт сам подберёт вопросы из банка и перемешает ответы. Можно распечатать или провести на доске."],
                  ["Распечатайте", "У слайдов и у теста есть кнопка «Печать». Слайды печатаются по одному или по четыре на лист, ключ к тесту выходит отдельным листом."],
                  ["Сохраните урок в свой класс", "В разделе «Мои уроки» добавьте класс, например 3 В, и складывайте в него уроки. Проведённые можно отмечать."]];
@@ -555,6 +633,19 @@
   });
 
   /* ---------- сборка экрана ---------- */
+  function needGrades(r) {
+    var gs = [];
+    function add(g) { if (g && !GCAT[g] && !GFAIL[g] && gs.indexOf(g) < 0) gs.push(g); }
+    if (r.name === "lesson") add(gradeOf(r.arg));
+    else if (r.name === "start") { var c = addClass(); add(c ? c.grade : U.grade); }
+    else if (r.name === "my") S.classes.forEach(function (c) { c.lessons.forEach(function (l) { add(gradeOf(l.id)); }); });
+    return gs;
+  }
+  function softRender() {
+    var el = document.activeElement;
+    if (route().name !== "lesson" && el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) return;   /* не сбиваем то, что человек печатает */
+    render();
+  }
   function render() {
     if (!CAT) return;
     var r = route(), html;
@@ -570,13 +661,18 @@
     app.innerHTML = html;
     if (r.name === "lesson") {
       var les = LESSONS[r.arg];
-      if (les) { setAudio(les); paintBoard(); paintPlay(); if (S.last !== les.id) { S.last = les.id; save(); } }
-      else if (lessonMeta(r.arg)) {
-        loadLesson(r.arg).then(function (d) {
-          if (route().arg !== d.id) return;
-          render();
-        }).catch(function () { var box = document.getElementById("loading"); if (box) box.querySelector("h3").textContent = "Не получилось открыть урок"; });
+      if (les) { setAudio(les); paintBoard(); paintPlay(); if (S.last !== les.id) { S.last = les.id; S.lastInfo = { t: les.title, g: les.grade, s: les.subject }; S.seen[les.id] = 1; save(); } }
+      else if (lessonMeta(r.arg) && U.lessonFail !== r.arg) {
+        var want = r.arg;
+        loadLesson(want).then(function () { if (route().arg === want) render(); }, function () { U.lessonFail = want; if (route().arg === want) render(); });
       }
+    }
+    /* темы нужного класса догружаются по требованию; пока идут, экран показывает «Загружаю» */
+    var need = needGrades(r);
+    if (need.length && !U.loading) {
+      U.loading = true;
+      var done = function () { U.loading = false; need.forEach(function (g) { if (!GCAT[g]) GFAIL[g] = true; }); softRender(); };
+      Promise.all(need.map(loadGrade)).then(done, done);
     }
     document.title = r.name === "lesson" && lessonMeta(r.arg) ? lessonMeta(r.arg).title + " — Урокер" : "Урокер — готовые уроки для учителя";
   }
@@ -603,24 +699,28 @@
     w.classList.toggle("fake-full", on); document.documentElement.classList.toggle("no-scroll", on);
     fullLabel(on); paintBoard();
   }
+  function paintTopics() {
+    var box = document.getElementById("topic-list"); if (box && U.grade && U.subj) box.innerHTML = topicList(U.grade, U.subj, addClass());
+  }
   var ACT = {
-    grade: function (d) { U.grade = +d.g; U.showProg = false; render(); },
-    homeGrade: function (d) { U.grade = +d.g; U.subj = null; U.showProg = false; go("start"); },
-    prog: function () {
-      U.showProg = !U.showProg; render();
-      if (U.showProg && U.grade && !PROGRAM[U.grade]) {
-        var g = U.grade;
-        loadProgram(g).then(function () { if (route().name === "start" && U.grade === g) render(); }).catch(function () { U.showProg = false; render(); toast("Не получилось загрузить программу. Проверьте интернет."); });
-      }
-    },
+    grade: function (d) { U.grade = +d.g; U.filter = ""; render(); },
+    homeGrade: function (d) { U.grade = +d.g; U.subj = null; U.filter = ""; go("start"); },
+    sec: function (d) { U.openSec[d.i] = !U.openSec[d.i]; paintTopics(); },
+    planGo: function (d) { U.slide = +d.i; U.tab = "slides"; render(); var b = document.getElementById("board-wrap"); if (b && b.scrollIntoView) b.scrollIntoView({ block: "center" }); },
+    printPlan: function () { var les = curLesson(); if (les) doPrint(planHtml(les, true), false); },
     theme: function (d) { S.theme = d.v; save(); var top = window.scrollY; render(); window.scrollTo(0, top); },
     nameEdit: function () { U.nameEdit = true; render(); var i = document.getElementById("teacher-name"); if (i) i.focus(); },
-    subj: function (d) { U.subj = d.s; render();
-      if (U.showProg && U.grade && !PROGRAM[U.grade]) { var g2 = U.grade; loadProgram(g2).then(function () { if (route().name === "start" && U.grade === g2) render(); }).catch(function () { U.showProg = false; render(); }); } var el = document.getElementById("step-topics"); if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "nearest" }); },
+    subj: function (d) { U.subj = d.s; U.filter = ""; render(); var el = document.getElementById("step-topics"); if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "nearest" }); },
     open: function (d) { U.tab = "slides"; go("lesson/" + d.id); },
     cancelAdd: function () { U.addFor = null; go("my"); },
     addToClass: function (d) { var cid = U.addFor; U.addFor = null; saveLessonTo(cid, d.id); go("my"); },
-    reload: function () { render(); },
+    reload: function () { GFAIL = {}; U.lessonFail = null; render(); },
+    share: function () {
+      var les = curLesson(), url = location.href, manual = function () { toast("Скопируйте адрес из строки браузера"); };
+      if (navigator.share) { navigator.share({ title: (les ? les.title : "Урок") + " — Урокер", url: url }).catch(function () {}); return; }
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(function () { toast("Ссылка на урок скопирована"); }, manual);
+      else manual();
+    },
     tab: function (d) { U.tab = d.t; U.quiz = null; if (d.t === "test") stopAudio(); render(); },
     prev: function () { moveSlide(-1); },
     next: function () { moveSlide(1); },
@@ -696,6 +796,7 @@
     }
   });
   document.addEventListener("input", function (e) {
+    if (e.target.id === "topic-filter") { U.filter = e.target.value.slice(0, 60); paintTopics(); }
     if (e.target.id === "a-seek") {
       var les = curLesson(); if (!les || !les.audio) return;
       var t = +e.target.value; seekTo(t);
@@ -712,7 +813,7 @@
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") { var w = document.getElementById("board-wrap"); if (w && w.classList.contains("fake-full")) fakeFull(false); else if (U.modal) ACT.closeModal(); return; }
     if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
-    if (!curLesson() || U.tab === "test") return;
+    if (!curLesson() || U.tab === "test" || U.tab === "plan") return;
     if (e.key === "ArrowRight" || e.key === "PageDown") { e.preventDefault(); moveSlide(1); }
     if (e.key === "ArrowLeft" || e.key === "PageUp") { e.preventDefault(); moveSlide(-1); }
     if (e.key === " " && document.fullscreenElement) { e.preventDefault(); moveSlide(1); }
@@ -723,7 +824,7 @@
   });
 
   /* ---------- запуск ---------- */
-  Promise.all([getJSON("catalog.json"), getJSON("config.json").catch(function () { return {}; })]).then(function (res) {
+  Promise.all([getJSON("catalog.json", true), getJSON("config.json", true).catch(function () { return {}; })]).then(function (res) {
     CAT = res[0]; CFG = res[1] || {}; render();
   }).catch(function () {
     app.innerHTML = '<div class="wrap" style="padding:48px 16px"><div class="card empty"><h3>Не получилось загрузить список уроков</h3><p class="muted">Проверьте интернет и обновите страницу.</p><button class="btn primary" onclick="location.reload()">Обновить</button></div></div>';
